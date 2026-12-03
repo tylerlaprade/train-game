@@ -1,7 +1,6 @@
 use std::time::Instant;
 
-use rand::Rng;
-use rand::SeedableRng;
+use rand::RngExt;
 use rand::rngs::SmallRng;
 
 pub const SEG_HEIGHT: usize = 13;
@@ -143,7 +142,7 @@ impl Game {
             unannounced_car: None,
             smoke: Vec::new(),
             smoke_spawn_accum: 0.0,
-            rng: SmallRng::from_entropy(),
+            rng: rand::make_rng(),
             started_at: now,
             time_offset_secs: 0.0,
             weather_offset_secs: 0.0,
@@ -392,12 +391,12 @@ impl Game {
     fn spawn_smoke_puff(&mut self) {
         let base_x = self.engine_smokestack_world_x();
         let base_y = self.engine_smokestack_top_row() as f32 - 0.5;
-        let n = self.rng.gen_range(2..=4);
+        let n = self.rng.random_range(2..=4);
         for _ in 0..n {
-            let dx: f32 = self.rng.gen_range(-0.8..0.8);
-            let dy: f32 = self.rng.gen_range(-0.3..0.3);
-            let vx: f32 = self.rng.gen_range(-1.5..1.5);
-            let vy: f32 = SMOKE_RISE + self.rng.gen_range(-1.5..1.5);
+            let dx: f32 = self.rng.random_range(-0.8..0.8);
+            let dy: f32 = self.rng.random_range(-0.3..0.3);
+            let vx: f32 = self.rng.random_range(-1.5..1.5);
+            let vy: f32 = SMOKE_RISE + self.rng.random_range(-1.5..1.5);
             self.smoke.push(Smoke {
                 x: base_x + dx,
                 y: base_y + dy,

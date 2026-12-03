@@ -234,12 +234,22 @@ fn looks_stalled(advanced: u64, since: Duration) -> bool {
 }
 
 /// Open the default OS audio sink, mirroring rodio's `open_default_sink` but
-/// with our own stream-error callback. The callback flips `lost` so the
-/// watchdog reacts immediately, and — just as importantly — keeps rodio's
-/// default handler from printing an error over the alternate screen the game
-/// is drawing into.
+/// with our own stream-error callback. The callback flips `lost` when the
+/// stream stops, so the watchdog reacts immediately, and — just as
+/// importantly — keeps rodio's default handler from printing an error over the
+/// alternate screen the game is drawing into. An underrun, a refused real-time
+/// priority or a followed route change leaves the stream playing.
 fn open_sink(lost: Arc<AtomicBool>) -> Option<MixerDeviceSink> {
-    let on_error = move |_: cpal::StreamError| lost.store(true, Ordering::Relaxed);
+    let on_error = move |error: cpal::Error| {
+        if !matches!(
+            error.kind(),
+            cpal::ErrorKind::Xrun
+                | cpal::ErrorKind::RealtimeDenied
+                | cpal::ErrorKind::DeviceChanged
+        ) {
+            lost.store(true, Ordering::Relaxed);
+        }
+    };
 
     let default = DeviceSinkBuilder::from_default_device()
         .ok()
