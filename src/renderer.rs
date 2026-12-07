@@ -279,17 +279,9 @@ struct BiomeVisual {
     ground_dark: Color,
     far: Color,
     near: Color,
-    far_freq: f32,
-    far_base: f32,
-    far_amp: f32,
-    far_detail: f32,
-    near_freq: f32,
-    near_base: f32,
-    near_amp: f32,
-    near_detail: f32,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum TerrainDepth {
     Far,
     Near,
@@ -303,10 +295,6 @@ struct TerrainLayer {
     color: Color,
     depth: TerrainDepth,
     world_offset: i32,
-    freq: f32,
-    base: f32,
-    amp: f32,
-    detail_amp: f32,
 }
 
 #[derive(Clone, Copy)]
@@ -681,6 +669,7 @@ pub struct Renderer {
     rows: usize,
     truecolor: bool,
     smooth_block_glyphs: bool,
+    tumbleweed_sightings: Vec<TumbleweedSighting>,
 }
 
 impl Default for Renderer {
@@ -698,6 +687,7 @@ impl Renderer {
             rows: 0,
             truecolor: truecolor_supported(),
             smooth_block_glyphs: smooth_block_glyphs_supported(),
+            tumbleweed_sightings: Vec::new(),
         }
     }
 
@@ -758,6 +748,12 @@ impl Renderer {
             self.smooth_block_glyphs,
         );
         draw_tracks(&mut self.grid, cols, rows, horizon, game.distance_traveled);
+        let tumbleweeds = sight_tumbleweeds(
+            &mut self.tumbleweed_sightings,
+            cols,
+            game.distance_traveled,
+            game.tumbleweed_roll,
+        );
         draw_biome_details(
             &mut self.grid,
             cols,
@@ -765,6 +761,7 @@ impl Renderer {
             horizon,
             sky,
             game.distance_traveled,
+            &tumbleweeds,
         );
         draw_precipitation(&mut self.grid, cols, horizon, sky, weather);
 
@@ -1051,14 +1048,6 @@ fn blend_biome(a: Biome, b: Biome, t: f32) -> BiomeVisual {
         ground_dark: blend(a.ground_dark, b.ground_dark, t),
         far: blend(a.far, b.far, t),
         near: blend(a.near, b.near, t),
-        far_freq: mix_f32(a.far_freq, b.far_freq, t),
-        far_base: mix_f32(a.far_base, b.far_base, t),
-        far_amp: mix_f32(a.far_amp, b.far_amp, t),
-        far_detail: mix_f32(a.far_detail, b.far_detail, t),
-        near_freq: mix_f32(a.near_freq, b.near_freq, t),
-        near_base: mix_f32(a.near_base, b.near_base, t),
-        near_amp: mix_f32(a.near_amp, b.near_amp, t),
-        near_detail: mix_f32(a.near_detail, b.near_detail, t),
     }
 }
 
@@ -1191,18 +1180,7 @@ fn draw_terrain(
         grid,
         cols,
         horizon,
-        TerrainLayer {
-            current_kind: biome.current_kind,
-            next_kind: biome.next_kind,
-            mix: biome.mix,
-            color: far,
-            depth: TerrainDepth::Far,
-            world_offset: snapped_scroll_offset(phase, FAR_SCROLL_SCALE),
-            freq: biome.far_freq,
-            base: biome.far_base,
-            amp: biome.far_amp,
-            detail_amp: biome.far_detail,
-        },
+        terrain_layer(biome, TerrainDepth::Far, phase, far),
         smooth_block_glyphs,
     );
     // Near hills: slightly darker than foreground grass, not pitch-black
@@ -1210,20 +1188,60 @@ fn draw_terrain(
         grid,
         cols,
         horizon,
-        TerrainLayer {
-            current_kind: biome.current_kind,
-            next_kind: biome.next_kind,
-            mix: biome.mix,
-            color: near,
-            depth: TerrainDepth::Near,
-            world_offset: snapped_scroll_offset(phase, NEAR_SCROLL_SCALE),
-            freq: biome.near_freq,
-            base: biome.near_base,
-            amp: biome.near_amp,
-            detail_amp: biome.near_detail,
-        },
+        terrain_layer(biome, TerrainDepth::Near, phase, near),
         smooth_block_glyphs,
     );
+}
+
+fn terrain_layer(
+    biome: BiomeVisual,
+    depth: TerrainDepth,
+    distance: f32,
+    color: Color,
+) -> TerrainLayer {
+    let scroll_scale = match depth {
+        TerrainDepth::Far => FAR_SCROLL_SCALE,
+        TerrainDepth::Near => NEAR_SCROLL_SCALE,
+    };
+    TerrainLayer {
+        current_kind: biome.current_kind,
+        next_kind: biome.next_kind,
+        mix: biome.mix,
+        color,
+        depth,
+        world_offset: snapped_scroll_offset(distance, scroll_scale),
+    }
+}
+
+/// Each biome's silhouette scrolls at its own fixed frequency, so a transition
+/// cross-fades two shapes that both stay put on the ground instead of
+/// stretching one shape whose phase races as the frequency blends.
+fn terrain_column_height(layer: TerrainLayer, x: usize) -> f32 {
+    let world_x = x as i32 + layer.world_offset;
+    mix_f32(
+        biome_terrain_height(layer.current_kind, layer.depth, world_x),
+        biome_terrain_height(layer.next_kind, layer.depth, world_x),
+        layer.mix,
+    )
+}
+
+fn biome_terrain_height(kind: BiomeKind, depth: TerrainDepth, world_x: i32) -> f32 {
+    let biome = biome_for(kind);
+    let (freq, base, amp, detail_amp) = match depth {
+        TerrainDepth::Far => (
+            biome.far_freq,
+            biome.far_base,
+            biome.far_amp,
+            biome.far_detail,
+        ),
+        TerrainDepth::Near => (
+            biome.near_freq,
+            biome.near_base,
+            biome.near_amp,
+            biome.near_detail,
+        ),
+    };
+    terrain_height_for(kind, depth, world_x as f32 * freq, base, amp, detail_amp)
 }
 
 fn draw_terrain_layer(
@@ -1239,9 +1257,7 @@ fn draw_terrain_layer(
         return;
     }
     for x in 0..cols {
-        let world_x = x as i32 + layer.world_offset;
-        let base_phase = world_x as f32 * layer.freq;
-        let h = terrain_height(layer, base_phase);
+        let h = terrain_column_height(layer, x);
         if h <= 0.0 {
             continue;
         }
@@ -1295,26 +1311,6 @@ fn draw_terrain_layer(
             };
         }
     }
-}
-
-fn terrain_height(layer: TerrainLayer, phase: f32) -> f32 {
-    let current = terrain_height_for(
-        layer.current_kind,
-        layer.depth,
-        phase,
-        layer.base,
-        layer.amp,
-        layer.detail_amp,
-    );
-    let next = terrain_height_for(
-        layer.next_kind,
-        layer.depth,
-        phase,
-        layer.base,
-        layer.amp,
-        layer.detail_amp,
-    );
-    mix_f32(current, next, layer.mix)
 }
 
 fn terrain_height_for(
@@ -1396,6 +1392,7 @@ fn draw_biome_details(
     horizon: usize,
     sky: SkyState,
     phase: f32,
+    tumbleweeds: &[Tumbleweed],
 ) {
     if horizon + 2 >= rows {
         return;
@@ -1412,6 +1409,7 @@ fn draw_biome_details(
             phase,
         },
         blend(rgb(188, 132, 62), sky.palette.ground, 0.18),
+        tumbleweeds,
     );
 
     for biome in BIOMES {
@@ -1784,25 +1782,86 @@ fn draw_cactus(grid: &mut [CellFmt], cols: usize, x: i32, base_y: i32, fg: Color
     put_detail(grid, cols, x, base_y, '│', fg);
 }
 
-fn draw_tumbleweeds(grid: &mut [CellFmt], cols: usize, layer: BiomeDetailLayer, fg: Color) {
-    const SPACING: f32 = 46.0;
-    let first = ((layer.phase - 4.0) / SPACING).floor() as i32 - 1;
-    let count = (cols as f32 / SPACING).ceil() as i32 + 4;
+#[derive(Clone, Copy)]
+struct TumbleweedSighting {
+    slot: i32,
+    in_desert: bool,
+}
 
-    for slot in first..first + count {
-        let seed = detail_hash(slot, 44);
-        let offset = (seed % 17) as f32 - 8.0;
-        let world_x = slot as f32 * SPACING + offset;
-        if !tumbleweed_world_is_in_desert_spawn_zone(world_x, cols) {
-            continue;
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Tumbleweed {
+    slot: i32,
+    x: i32,
+}
+
+const TUMBLEWEED_SPACING: f32 = 46.0;
+const TUMBLEWEED_SIGHTING_MARGIN: i32 = 8;
+
+fn tumbleweed_home_x(slot: i32) -> f32 {
+    let offset = (detail_hash(slot, 44) % 17) as f32 - 8.0;
+    slot as f32 * TUMBLEWEED_SPACING + offset
+}
+
+fn tumbleweed_screen_x(slot: i32, distance: f32, roll: f32) -> i32 {
+    (tumbleweed_home_x(slot) + roll).round() as i32
+        - snapped_scroll_offset(distance, FOREGROUND_SCROLL_SCALE)
+}
+
+/// Settle whether each tumbleweed belongs to the desert once, as it first comes
+/// into view just off screen, and keep that until it leaves, so the wind can roll
+/// one across a desert edge without it appearing or vanishing in plain sight.
+fn sight_tumbleweeds(
+    sightings: &mut Vec<TumbleweedSighting>,
+    cols: usize,
+    distance: f32,
+    roll: f32,
+) -> Vec<Tumbleweed> {
+    let margin = TUMBLEWEED_SIGHTING_MARGIN;
+    let in_view = |slot| {
+        (-margin..=cols as i32 + margin).contains(&tumbleweed_screen_x(slot, distance, roll))
+    };
+    sightings.retain(|sighting| in_view(sighting.slot));
+
+    let leftmost_home = distance - roll - margin as f32;
+    let first = (leftmost_home / TUMBLEWEED_SPACING).floor() as i32 - 1;
+    let last = ((leftmost_home + (cols as i32 + 2 * margin) as f32) / TUMBLEWEED_SPACING).ceil()
+        as i32
+        + 1;
+    for slot in first..=last {
+        if in_view(slot) && !sightings.iter().any(|sighting| sighting.slot == slot) {
+            sightings.push(TumbleweedSighting {
+                slot,
+                in_desert: tumbleweed_world_is_in_desert_spawn_zone(
+                    tumbleweed_home_x(slot) + roll,
+                    cols,
+                ),
+            });
         }
+    }
 
-        let x = world_x as i32 - snapped_scroll_offset(layer.phase, FOREGROUND_SCROLL_SCALE);
+    sightings
+        .iter()
+        .filter(|sighting| sighting.in_desert)
+        .map(|sighting| Tumbleweed {
+            slot: sighting.slot,
+            x: tumbleweed_screen_x(sighting.slot, distance, roll),
+        })
+        .collect()
+}
+
+fn draw_tumbleweeds(
+    grid: &mut [CellFmt],
+    cols: usize,
+    layer: BiomeDetailLayer,
+    fg: Color,
+    tumbleweeds: &[Tumbleweed],
+) {
+    for &Tumbleweed { slot, x } in tumbleweeds {
         if x < -2 || x > cols as i32 + 2 {
             continue;
         }
 
-        let lane_slot = slot + (seed % 97) as i32;
+        let lane_slot = slot + (detail_hash(slot, 44) % 97) as i32;
         let Some(base_y) = foreground_base_y(layer.rows, layer.horizon, lane_slot, 45, 1) else {
             continue;
         };
@@ -2698,20 +2757,79 @@ mod tests {
     }
 
     #[test]
+    fn terrain_scrolls_with_the_train_through_every_biome_transition() {
+        const COLS: usize = 160;
+        const TALLER_THAN_ANY_TERRAIN: f32 = 16.0;
+        let biome_count = BIOMES.len() as f32;
+
+        for lap in [0.0, 6.0] {
+            for segment in 0..BIOMES.len() {
+                let segment_start =
+                    (lap * biome_count + segment as f32) * BIOME_TRANSITION_DISTANCE;
+                let mut distance = segment_start + BIOME_BLEND_START_DISTANCE - 40.0;
+                while distance < segment_start + BIOME_TRANSITION_DISTANCE + 40.0 {
+                    for depth in [TerrainDepth::Far, TerrainDepth::Near] {
+                        for train_step in [1.0_f32, -1.0] {
+                            let moved = distance + train_step;
+                            let before = terrain_layer(
+                                biome_visual(distance),
+                                depth,
+                                distance,
+                                Color::Reset,
+                            );
+                            let after =
+                                terrain_layer(biome_visual(moved), depth, moved, Color::Reset);
+
+                            let scroll = after.world_offset - before.world_offset;
+                            assert!(
+                                scroll == 0 || scroll == train_step as i32,
+                                "{depth:?} terrain scrolled {scroll} cells when the train moved {train_step} at {distance}"
+                            );
+
+                            let (earlier, later) = if moved > distance {
+                                (before, after)
+                            } else {
+                                (after, before)
+                            };
+                            let fade = if earlier.current_kind == later.current_kind {
+                                later.mix - earlier.mix
+                            } else {
+                                (1.0 - earlier.mix) + later.mix
+                            };
+                            for x in 0..COLS {
+                                let Ok(source_x) = usize::try_from(x as i32 + scroll) else {
+                                    continue;
+                                };
+                                if source_x >= COLS {
+                                    continue;
+                                }
+                                let was = terrain_column_height(before, source_x);
+                                let now = terrain_column_height(after, x);
+                                assert!(
+                                    (now - was).abs()
+                                        <= fade.abs() * TALLER_THAN_ANY_TERRAIN + 1e-3,
+                                    "{depth:?} terrain slid sideways at column {x} when the train moved {train_step} at {distance}: {was} became {now}"
+                                );
+                            }
+                        }
+                    }
+                    distance += 1.0;
+                }
+            }
+        }
+    }
+
+    #[test]
     fn terrain_layer_moves_as_one_raster() {
         let cols = 80;
         let horizon = 18;
         let layer = TerrainLayer {
             current_kind: BiomeKind::Mountains,
-            next_kind: BiomeKind::Mountains,
-            mix: 0.0,
+            next_kind: BiomeKind::Desert,
+            mix: 0.4,
             color: rgb(120, 128, 128),
             depth: TerrainDepth::Far,
             world_offset: 12,
-            freq: 0.048,
-            base: 3.0,
-            amp: 5.8,
-            detail_amp: 2.4,
         };
         let mut before = vec![BLANK; cols * horizon];
         let mut after = vec![BLANK; cols * horizon];
@@ -2808,6 +2926,125 @@ mod tests {
     }
 
     #[test]
+    fn debug_skip_lands_where_the_whole_scene_is_the_next_biome() {
+        let cols = 200;
+        let mut game = Game::new(cols as u16, 40);
+
+        for expected in BIOMES.iter().cycle().skip(1).take(BIOMES.len() + 1) {
+            game.skip_to_next_biome();
+
+            let distance = game.distance_traveled;
+            let (current, _, mix) = biome_transition(distance);
+            assert_eq!(current.kind, expected.kind);
+            assert!(
+                mix.abs() < f32::EPSILON,
+                "{:?} was still blending",
+                expected.kind
+            );
+            let left = snapped_scroll_offset(distance, FOREGROUND_SCROLL_SCALE);
+            for world in left..left + cols as i32 {
+                assert_eq!(
+                    detail_biome_for_layer_world(world, world, cols),
+                    expected.kind
+                );
+            }
+            if expected.kind == BiomeKind::Desert {
+                assert_ne!(sight_tumbleweeds(&mut Vec::new(), cols, distance, 0.0), []);
+            }
+        }
+    }
+
+    #[test]
+    fn tumbleweeds_roll_with_the_wind_and_scroll_with_the_ground() {
+        let cols = 120;
+        let distance = BIOME_TRANSITION_DISTANCE * 3.4;
+        let mut sightings = Vec::new();
+
+        let start = sight_tumbleweeds(&mut sightings, cols, distance, 0.0);
+        let train_stopped = sight_tumbleweeds(&mut sightings, cols, distance, 3.0);
+        let train_driving = sight_tumbleweeds(&mut sightings, cols, distance + 10.0, 4.0);
+
+        let on_screen: Vec<Tumbleweed> = start
+            .into_iter()
+            .filter(|tumbleweed| (0..cols as i32).contains(&tumbleweed.x))
+            .collect();
+        assert_ne!(on_screen, []);
+        let moved = |later: &[Tumbleweed], tumbleweed: Tumbleweed| {
+            later
+                .iter()
+                .find(|other| other.slot == tumbleweed.slot)
+                .map(|other| other.x - tumbleweed.x)
+        };
+        for tumbleweed in on_screen {
+            assert_eq!(moved(&train_stopped, tumbleweed), Some(3));
+            assert_eq!(moved(&train_driving, tumbleweed), Some(4 - 10));
+        }
+    }
+
+    #[test]
+    fn tumbleweeds_never_appear_or_vanish_on_screen() {
+        let cols = 120;
+        let frame_secs = 1.0 / 30.0;
+        let on_screen = |x: i32| (-1..=cols as i32).contains(&x);
+        let mut distance = BIOME_TRANSITION_DISTANCE * 3.0 - 200.0;
+        let mut roll = 0.0;
+        let mut sightings = Vec::new();
+        let mut shown: Vec<Tumbleweed> = Vec::new();
+        let mut frames_with_tumbleweeds = 0;
+
+        for (velocity, secs) in [
+            (32.0, 12.0),
+            (0.0, 25.0),
+            (32.0, 2.0),
+            (0.0, 25.0),
+            (32.0, 25.0),
+            (0.0, 20.0),
+            (-32.0, 10.0),
+            (0.0, 20.0),
+            (-32.0, 30.0),
+            (0.0, 25.0),
+        ] {
+            for _ in 0..(secs / frame_secs) as usize {
+                let (last_distance, last_roll) = (distance, roll);
+                distance += velocity * frame_secs;
+                roll += crate::game::TUMBLEWEED_ROLL_CELLS_PER_SEC * frame_secs;
+                let now: Vec<Tumbleweed> = sight_tumbleweeds(&mut sightings, cols, distance, roll)
+                    .into_iter()
+                    .filter(|tumbleweed| on_screen(tumbleweed.x))
+                    .collect();
+
+                for tumbleweed in &now {
+                    if !shown.iter().any(|before| before.slot == tumbleweed.slot) {
+                        let was_at = tumbleweed_screen_x(tumbleweed.slot, last_distance, last_roll);
+                        assert!(
+                            !on_screen(was_at),
+                            "tumbleweed {} appeared on screen at column {} (distance {distance})",
+                            tumbleweed.slot,
+                            tumbleweed.x
+                        );
+                    }
+                }
+                for before in &shown {
+                    if !now.iter().any(|tumbleweed| tumbleweed.slot == before.slot) {
+                        let now_at = tumbleweed_screen_x(before.slot, distance, roll);
+                        assert!(
+                            !on_screen(now_at),
+                            "tumbleweed {} vanished on screen at column {now_at} (distance {distance})",
+                            before.slot
+                        );
+                    }
+                }
+                if !now.is_empty() {
+                    frames_with_tumbleweeds += 1;
+                }
+                shown = now;
+            }
+        }
+
+        assert!(frames_with_tumbleweeds > 0);
+    }
+
+    #[test]
     fn biome_detail_transition_starts_beyond_visible_slots() {
         let cols = 80;
         let first_visible = BIOME_BLEND_START_DISTANCE.round() as i32;
@@ -2887,6 +3124,7 @@ mod tests {
                 horizon,
                 sky_state_with_weather(0.0, 0.0),
                 phase,
+                &sight_tumbleweeds(&mut Vec::new(), cols, phase, 0.0),
             );
 
             for r in 0..=horizon + 1 {

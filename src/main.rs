@@ -357,7 +357,7 @@ fn handle_key(
         KeyCode::Char(ch)
             if k.modifiers.contains(KeyModifiers::CONTROL) && ch.eq_ignore_ascii_case(&'b') =>
         {
-            game.skip_to_next_biome_transition();
+            game.skip_to_next_biome();
         }
         KeyCode::Char(ch)
             if k.modifiers.contains(KeyModifiers::CONTROL) && ch.eq_ignore_ascii_case(&'r') =>
@@ -383,7 +383,7 @@ mod tests {
         handle_key,
     };
     use crate::game::{
-        BIOME_BLEND_START_DISTANCE, BIOME_DEBUG_SKIP_MARGIN, DAY_CYCLE_SECS, Game,
+        BIOME_MIDDLE_DISTANCE, BIOME_TRANSITION_DISTANCE, DAY_CYCLE_SECS, Game,
         TIME_DEBUG_SKIP_SECS, WEATHER_CYCLE_SECS, WEATHER_EVENT_PHASE,
     };
     use crossterm::Command;
@@ -442,7 +442,7 @@ mod tests {
     }
 
     #[test]
-    fn ctrl_b_skips_to_biome_transition_debug_point() {
+    fn ctrl_b_skips_to_the_middle_of_the_next_biome() {
         let mut game = Game::new(200, 40);
         let mut audio = None;
         let mut input = InputState::default();
@@ -458,7 +458,7 @@ mod tests {
         );
 
         assert!(
-            (game.distance_traveled - (BIOME_BLEND_START_DISTANCE - BIOME_DEBUG_SKIP_MARGIN)).abs()
+            (game.distance_traveled - (BIOME_TRANSITION_DISTANCE + BIOME_MIDDLE_DISTANCE)).abs()
                 < f32::EPSILON
         );
     }

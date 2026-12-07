@@ -8,6 +8,7 @@ pub const SMOKE_RISE: f32 = -8.0;
 pub const SMOKE_MAX_AGE: f32 = 3.0;
 pub const SMOKE_SPAWN_INTERVAL: f32 = 0.08;
 pub const TRAIN_SPEED_CELLS_PER_SEC: f32 = 32.0;
+pub const TUMBLEWEED_ROLL_CELLS_PER_SEC: f32 = 6.0;
 pub const DAY_CYCLE_SECS: f32 = 84.0;
 pub const TIME_DEBUG_SKIP_SECS: f32 = DAY_CYCLE_SECS * 0.125;
 pub const WEATHER_CYCLE_SECS: f32 = DAY_CYCLE_SECS * 1.65;
@@ -16,7 +17,7 @@ pub const BIOME_TRANSITION_DISTANCE: f32 = TRAIN_SPEED_CELLS_PER_SEC * DAY_CYCLE
 pub const BIOME_BLEND_FRACTION: f32 = 0.25;
 pub const BIOME_BLEND_START_DISTANCE: f32 =
     BIOME_TRANSITION_DISTANCE * (1.0 - BIOME_BLEND_FRACTION);
-pub const BIOME_DEBUG_SKIP_MARGIN: f32 = TRAIN_SPEED_CELLS_PER_SEC * 2.0;
+pub const BIOME_MIDDLE_DISTANCE: f32 = BIOME_BLEND_START_DISTANCE * 0.5;
 pub const TRAIN_KEEP_MOVING_MS: u128 = 650;
 pub const CELEBRATE_MS: u128 = 900;
 
@@ -97,6 +98,8 @@ pub struct Game {
     /// motion adds, backward motion subtracts). Used to drive parallax so the
     /// terrain stops with the train and reverses on backwards motion.
     pub distance_traveled: f32,
+    /// How far the wind has rolled every tumbleweed, train moving or not.
+    pub tumbleweed_roll: f32,
     /// Furthest-back distance the train has reached since the last car was
     /// earned. A new car ("another wheel") is granted once the train has
     /// traveled one full `cycle` forward of this point, so only a genuine
@@ -137,6 +140,7 @@ impl Game {
             head_x: crate::renderer::ENGINE.width as f32 - 1.0,
             velocity: 0.0,
             distance_traveled: 0.0,
+            tumbleweed_roll: 0.0,
             wheel_anchor: 0.0,
             cars: Vec::new(),
             unannounced_car: None,
@@ -270,6 +274,7 @@ impl Game {
             self.head_x = self.head_x.rem_euclid(cycle);
         }
         self.distance_traveled += self.velocity * dt;
+        self.tumbleweed_roll += TUMBLEWEED_ROLL_CELLS_PER_SEC * dt;
 
         self.award_wheels(cycle);
 
@@ -445,19 +450,15 @@ impl Game {
         matches!(self.last_celebrate, Some(t) if t.elapsed().as_millis() < CELEBRATE_MS)
     }
 
-    pub fn skip_to_next_biome_transition(&mut self) {
+    /// A biome holds the screen from halfway through the blend that brings it in
+    /// to halfway through the blend that takes it away, and `BIOME_MIDDLE_DISTANCE`
+    /// into its segment is the middle of that span.
+    pub fn skip_to_next_biome(&mut self) {
         let distance = self.distance_traveled.max(0.0);
-        let segment = (distance / BIOME_TRANSITION_DISTANCE).floor();
-        let transition_start = segment * BIOME_TRANSITION_DISTANCE + BIOME_BLEND_START_DISTANCE;
-        let debug_point = transition_start - BIOME_DEBUG_SKIP_MARGIN;
-        let target = if distance <= debug_point + f32::EPSILON {
-            debug_point
-        } else {
-            (segment + 1.0) * BIOME_TRANSITION_DISTANCE + BIOME_BLEND_START_DISTANCE
-                - BIOME_DEBUG_SKIP_MARGIN
-        };
-
-        self.distance_traveled = target;
+        let current_biome =
+            ((distance - BIOME_MIDDLE_DISTANCE) / BIOME_TRANSITION_DISTANCE).round();
+        self.distance_traveled =
+            (current_biome + 1.0) * BIOME_TRANSITION_DISTANCE + BIOME_MIDDLE_DISTANCE;
     }
 }
 
@@ -465,8 +466,7 @@ impl Game {
 mod tests {
     use super::{Car, CarColor, CarKind, Game};
     use crate::game::{
-        BIOME_BLEND_START_DISTANCE, BIOME_DEBUG_SKIP_MARGIN, BIOME_TRANSITION_DISTANCE,
-        TRAIN_SPEED_CELLS_PER_SEC,
+        BIOME_MIDDLE_DISTANCE, BIOME_TRANSITION_DISTANCE, TRAIN_SPEED_CELLS_PER_SEC,
     };
     use std::time::Duration;
 
@@ -647,24 +647,25 @@ mod tests {
     }
 
     #[test]
-    fn debug_skip_lands_just_before_next_biome_transition() {
+    fn wind_rolls_tumbleweeds_while_the_train_is_stopped() {
         let mut game = Game::new(200, 40);
 
-        game.skip_to_next_biome_transition();
-        assert!(
-            (game.distance_traveled - (BIOME_BLEND_START_DISTANCE - BIOME_DEBUG_SKIP_MARGIN)).abs()
-                < f32::EPSILON
-        );
+        game.tick_at(game.last_tick + Duration::from_millis(50));
+        let rolled = game.tumbleweed_roll;
+        game.tick_at(game.last_tick + Duration::from_millis(50));
 
-        game.distance_traveled = BIOME_BLEND_START_DISTANCE;
-        game.skip_to_next_biome_transition();
-        assert!(
-            (game.distance_traveled
-                - (BIOME_TRANSITION_DISTANCE + BIOME_BLEND_START_DISTANCE
-                    - BIOME_DEBUG_SKIP_MARGIN))
-                .abs()
-                < f32::EPSILON
-        );
+        assert!(game.distance_traveled.abs() < f32::EPSILON);
+        assert!(game.tumbleweed_roll > rolled);
+    }
+
+    #[test]
+    fn debug_skip_lands_in_the_middle_of_the_next_biome() {
+        let mut game = Game::new(200, 40);
+
+        game.skip_to_next_biome();
+
+        let expected = BIOME_TRANSITION_DISTANCE + BIOME_MIDDLE_DISTANCE;
+        assert!((game.distance_traveled - expected).abs() < f32::EPSILON);
     }
 
     #[test]
@@ -672,34 +673,41 @@ mod tests {
         let mut game = Game::new(200, 40);
         game.distance_traveled = -BIOME_TRANSITION_DISTANCE * 2.0;
 
-        game.skip_to_next_biome_transition();
+        game.skip_to_next_biome();
 
-        assert!(
-            (game.distance_traveled - (BIOME_BLEND_START_DISTANCE - BIOME_DEBUG_SKIP_MARGIN)).abs()
-                < f32::EPSILON
-        );
-    }
-
-    #[test]
-    fn debug_skip_stays_on_upcoming_transition_before_blend_starts() {
-        let mut game = Game::new(200, 40);
-        game.skip_to_next_biome_transition();
-        let first_debug_point = game.distance_traveled;
-
-        game.skip_to_next_biome_transition();
-
-        assert!((game.distance_traveled - first_debug_point).abs() < f32::EPSILON);
-    }
-
-    #[test]
-    fn debug_skip_does_not_jump_back_after_debug_point() {
-        let mut game = Game::new(200, 40);
-        game.distance_traveled = BIOME_BLEND_START_DISTANCE - BIOME_DEBUG_SKIP_MARGIN * 0.5;
-
-        game.skip_to_next_biome_transition();
-
-        let expected =
-            BIOME_TRANSITION_DISTANCE + BIOME_BLEND_START_DISTANCE - BIOME_DEBUG_SKIP_MARGIN;
+        let expected = BIOME_TRANSITION_DISTANCE + BIOME_MIDDLE_DISTANCE;
         assert!((game.distance_traveled - expected).abs() < f32::EPSILON);
+    }
+
+    #[test]
+    fn pressing_debug_skip_twice_moves_on_to_the_following_biome() {
+        let mut game = Game::new(200, 40);
+
+        game.skip_to_next_biome();
+        game.skip_to_next_biome();
+
+        let expected = BIOME_TRANSITION_DISTANCE * 2.0 + BIOME_MIDDLE_DISTANCE;
+        assert!((game.distance_traveled - expected).abs() < f32::EPSILON);
+    }
+
+    #[test]
+    fn debug_skip_always_moves_forward_into_a_new_biome() {
+        let mut game = Game::new(200, 40);
+        let mut distance = 0.0;
+        while distance < BIOME_TRANSITION_DISTANCE * 3.0 {
+            game.distance_traveled = distance;
+
+            game.skip_to_next_biome();
+
+            let jump = game.distance_traveled - distance;
+            let biome =
+                (game.distance_traveled - BIOME_MIDDLE_DISTANCE) / BIOME_TRANSITION_DISTANCE;
+            assert!(
+                (BIOME_TRANSITION_DISTANCE * 0.5..=BIOME_TRANSITION_DISTANCE * 1.5).contains(&jump),
+                "skip from {distance} jumped {jump}"
+            );
+            assert!((biome - biome.round()).abs() < 1e-4);
+            distance += 7.0;
+        }
     }
 }
